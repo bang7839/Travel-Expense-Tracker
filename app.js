@@ -2221,6 +2221,132 @@ const ExpenseForm = (() => {
       });
       fileInput.value = ''; // allow re-selecting same files
     });
+
+    // ── AI Receipt Scanner (Cloudflare Worker + Gemini) ──
+    const AI_RECEIPT_WORKER_URL = 'https://travelpay-ai.bang7839.workers.dev/';
+    const aiScanBtn   = document.getElementById('btn-ai-scan-receipt');
+    const aiScanInput = document.getElementById('ai-receipt-input');
+    const aiScanLabel = document.getElementById('ai-scan-label');
+
+    function _compressImageForAI(file, maxDim = 1280, quality = 0.82) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('無法讀取圖片檔案'));
+        reader.onload = ev => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('圖片格式無法解析'));
+          img.onload = () => {
+            let { width, height } = img;
+            if (width > maxDim || height > maxDim) {
+              if (width >= height) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              } else {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          };
+          img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    if (aiScanBtn && aiScanInput) {
+      aiScanBtn.addEventListener('click', () => {
+        if (aiScanBtn.disabled) return;
+        aiScanInput.value = '';
+        aiScanInput.click();
+      });
+
+      aiScanInput.addEventListener('change', async e => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        const origLabel = aiScanLabel ? aiScanLabel.textContent : '📸 AI 拍收據／選照片自動填表';
+        aiScanBtn.disabled = true;
+        if (aiScanLabel) aiScanLabel.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> AI 正在辨識收據中…';
+
+        try {
+          const dataUrl = await _compressImageForAI(file);
+          const base64  = dataUrl.split(',')[1];
+
+          // 自動將壓縮後的收據加入附件預覽，方便日後查帳
+          _attachments.push({
+            data: dataUrl,
+            name: file.name || `receipt_${Date.now()}.jpg`,
+            type: 'image/jpeg',
+          });
+          _renderAttachmentPreviews();
+
+          const res = await fetch(AI_RECEIPT_WORKER_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageBase64: base64,
+              mimeType: 'image/jpeg',
+              baseCurrency: Store.settings().baseCurrency || 'TWD',
+              today: document.getElementById('expense-date')?.value || new Date().toISOString().split('T')[0],
+            }),
+          });
+
+          const json = await res.json();
+          if (!res.ok || !json.ok || !json.result) {
+            throw new Error(json?.error || `辨識服務回應異常 (${res.status})`);
+          }
+
+          const r = json.result;
+          // 1. 金額
+          if (r.amount && Number(r.amount) > 0) {
+            document.getElementById('expense-amount').value = Number(r.amount);
+          }
+          // 2. 幣別
+          if (r.currency) {
+            const currSel = document.getElementById('expense-currency');
+            const code = String(r.currency).toUpperCase().trim();
+            if ([...currSel.options].some(o => o.value === code)) {
+              currSel.value = code;
+            }
+          }
+          // 3. 消費名稱
+          if (r.title) {
+            document.getElementById('expense-title').value = String(r.title).trim();
+          }
+          // 4. 分類
+          const validCats = ['餐飲', '交通', '住宿', '購物', '門票', '其他'];
+          if (r.category && validCats.includes(r.category)) {
+            document.getElementById('expense-category').value = r.category;
+            document.querySelectorAll('#cat-selector .cat-btn').forEach(b => {
+              b.classList.toggle('active', b.dataset.val === r.category);
+            });
+          }
+          // 5. 日期
+          if (r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date)) {
+            document.getElementById('expense-date').value = r.date;
+          }
+          // 6. 備註
+          if (r.note) {
+            document.getElementById('expense-note').value = String(r.note).trim();
+          }
+
+          showToast('✨ AI 辨識完成！請確認金額與內容後按儲存', 'success');
+        } catch (err) {
+          console.warn('AI 收據辨識失敗:', err);
+          showToast('❌ 收據辨識失敗：' + (err.message || '請稍後再試'), 'error');
+        } finally {
+          aiScanBtn.disabled = false;
+          if (aiScanLabel) aiScanLabel.textContent = origLabel;
+          aiScanInput.value = '';
+        }
+      });
+    }
   });
 
   return { open, save, _removeAttachment };

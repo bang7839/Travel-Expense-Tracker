@@ -270,6 +270,15 @@
       <form class="modal-body" id="form-expense" novalidate>
         <input type="hidden" id="expense-id">
 
+        <!-- AI Receipt Scanner -->
+        <div class="mb-4" id="ai-scan-box">
+          <input type="file" id="ai-receipt-input" accept="image/*" style="display:none;" aria-label="拍收據自動辨識">
+          <button type="button" id="btn-ai-scan-receipt" class="btn w-full" style="display:flex;align-items:center;justify-content:center;gap:8px;padding:11px 14px;border-radius:var(--r-md);background:linear-gradient(135deg, rgba(255,159,67,0.18), rgba(108,92,231,0.22));border:1px solid rgba(255,159,67,0.45);color:var(--text-primary);font-weight:700;font-size:var(--fz-sm);cursor:pointer;">
+            <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--orange-400);"></i>
+            <span id="ai-scan-label">📸 AI 拍收據／選照片自動填表</span>
+          </button>
+        </div>
+
         <!-- Amount + Currency -->
         <div class="form-group mb-4">
           <label class="form-label"><i class="fa-solid fa-coins"></i> 金額</label>
@@ -622,6 +631,6 @@
   <script src="firebase-config.js" onerror="void 0"></script>
 
   <!-- Main App Script -->
-  <script src="app.js?v=20261207_anon_auth"></script>
+  <script src="app.js?v=20261207_ai_scan"></script>
 </body>
 </html>

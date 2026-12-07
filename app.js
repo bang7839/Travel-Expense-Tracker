@@ -105,13 +105,39 @@ const Store = (() => {
     }
   }
 
-  // Save to localStorage
+  // Save to localStorage (with QuotaExceededError protection when many receipt photos are stored)
   function save() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    const payload = {
       trips:         state.trips,
       currentTripId: state.currentTripId,
       deletedTrips:  state.deletedTrips || {},
-    }));
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch (err) {
+      console.warn('localStorage 空間不足，改為精簡本機快取（完整照片已安全同步於 Firebase 雲端）:', err);
+      try {
+        // 本機快取移除大圖 base64，保留所有文字帳目，完整照片仍存在記憶體與 Firebase 雲端
+        const slimTrips = {};
+        Object.entries(state.trips).forEach(([id, t]) => {
+          slimTrips[id] = {
+            ...t,
+            expenses: (t.expenses || []).map(e => ({
+              ...e,
+              attachments: [],
+              attachmentData: '',
+            })),
+          };
+        });
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          trips: slimTrips,
+          currentTripId: state.currentTripId,
+          deletedTrips: state.deletedTrips || {},
+        }));
+      } catch (e2) {
+        console.warn('localStorage 精簡儲存失敗:', e2);
+      }
+    }
   }
 
   // ── Internal State ──
@@ -1428,12 +1454,18 @@ const UI = (() => {
       conv = `≈ ${currSym(s.baseCurrency)}${fmtMoney(baseAmt, s.baseCurrency)}`;
     }
 
-    const hasAtt  = !!e.attachmentData;
-    const isImg   = hasAtt && e.attachmentType && e.attachmentType.startsWith('image/');
+    const attList = (e.attachments && e.attachments.length > 0)
+      ? e.attachments
+      : (e.attachmentData ? [{ data: e.attachmentData, type: e.attachmentType || '' }] : []);
+    const hasAtt  = attList.length > 0;
+    const isImg   = hasAtt && attList[0].type && attList[0].type.startsWith('image/');
+    const attLabel = isImg
+      ? (attList.length > 1 ? `相片 (${attList.length})` : '相片')
+      : (attList.length > 1 ? `附件 (${attList.length})` : '附件');
     const attHtml = hasAtt
-      ? `<span class="chip chip-media" onclick="event.stopPropagation(); AppEvents.viewAttachment('${esc(e.id)}')" title="查看附件">
+      ? `<span class="chip chip-media" onclick="event.stopPropagation(); AppEvents.viewAttachment('${esc(e.id)}')" title="查看留存照片／附件">
            <i class="fa-solid ${isImg ? 'fa-image' : 'fa-paperclip'}"></i>
-           ${isImg ? '相片' : '附件'}
+           ${attLabel}
          </span>`
       : '';
 
@@ -2141,10 +2173,9 @@ const ExpenseForm = (() => {
     const expense = {
       currency, amount, title, category, paidBy,
       paymentMethod: method, date, note, splitWith,
-      // Multi-attachment
+      // Multi-attachment (不重複存入 legacy attachmentData，省下 50% 雲端與本機空間)
       attachments: _attachments.length > 0 ? [..._attachments] : [],
-      // Legacy compat for GAS
-      attachmentData: _attachments[0]?.data || '',
+      attachmentData: '',
       attachmentName: _attachments[0]?.name || '',
       attachmentType: _attachments[0]?.type || '',
     };
@@ -2275,12 +2306,14 @@ const ExpenseForm = (() => {
         if (aiScanLabel) aiScanLabel.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> AI 正在辨識收據中…';
 
         try {
-          const dataUrl = await _compressImageForAI(file);
-          const base64  = dataUrl.split(',')[1];
+          // 1280px 供 AI 清晰辨識文字；960px 輕量版留存為收據相片附件（單張約 60~90KB）
+          const aiDataUrl      = await _compressImageForAI(file, 1280, 0.82);
+          const archiveDataUrl = await _compressImageForAI(file, 960, 0.72);
+          const base64         = aiDataUrl.split(',')[1];
 
-          // 自動將壓縮後的收據加入附件預覽，方便日後查帳
+          // 自動將壓縮後的收據加入附件留存，儲存後會同步到 Firebase 雲端供所有成員查看
           _attachments.push({
-            data: dataUrl,
+            data: archiveDataUrl,
             name: file.name || `receipt_${Date.now()}.jpg`,
             type: 'image/jpeg',
           });

@@ -797,6 +797,40 @@ const Sync = (() => {
   let _db = null;
   let _activeTripId = null;
   let _currentListener = null;
+  let _authReadyPromise = null;
+
+  function _ensureAuth() {
+    if (_authReadyPromise) return _authReadyPromise;
+    if (typeof firebase === 'undefined' || typeof firebase.auth !== 'function') {
+      return Promise.resolve(null);
+    }
+    _authReadyPromise = new Promise(resolve => {
+      try {
+        const auth = firebase.auth();
+        if (auth.currentUser) {
+          resolve(auth.currentUser);
+          return;
+        }
+        const unsub = auth.onAuthStateChanged(user => {
+          unsub();
+          if (user) {
+            resolve(user);
+          } else {
+            auth.signInAnonymously()
+              .then(cred => resolve(cred.user))
+              .catch(err => {
+                console.warn('Firebase 匿名登入失敗（請確認 Firebase 後台已啟用匿名登入）:', err);
+                resolve(null);
+              });
+          }
+        });
+      } catch (e) {
+        console.warn('Firebase Auth 初始化異常:', e);
+        resolve(null);
+      }
+    });
+    return _authReadyPromise;
+  }
 
   function init() {
     try {
@@ -815,8 +849,10 @@ const Sync = (() => {
           }
         });
 
-        // 監聽所有行程清單（讓多手機下拉選單自動同步即時出現新行程）
-        _listenAllTrips();
+        // 完成匿名驗證後再監聽所有行程清單（讓多手機下拉選單自動同步即時出現新行程）
+        _ensureAuth().then(() => {
+          _listenAllTrips();
+        });
       }
     } catch (e) {
       console.warn('Firebase 初始化異常:', e);
@@ -878,17 +914,17 @@ const Sync = (() => {
       return Promise.resolve();
     }
 
-    // 切換即時監聽目標行程
-    if (_activeTripId !== tid && _currentListener) {
-      _currentListener.off();
-      _currentListener = null;
-    }
-    _activeTripId = tid;
+    return _ensureAuth().then(() => new Promise(resolve => {
+      // 切換即時監聽目標行程
+      if (_activeTripId !== tid && _currentListener) {
+        _currentListener.off();
+        _currentListener = null;
+      }
+      _activeTripId = tid;
 
-    const ref = _db.ref(`trips/${tid}`);
-    _currentListener = ref;
+      const ref = _db.ref(`trips/${tid}`);
+      _currentListener = ref;
 
-    return new Promise(resolve => {
       // 1. 初次載入與檢查
       ref.once('value').then(snap => {
         const remote = snap.val();
@@ -968,7 +1004,7 @@ const Sync = (() => {
           UI.renderAll();
         }
       });
-    });
+    }));
   }
 
   function _clean(val) {
@@ -980,24 +1016,26 @@ const Sync = (() => {
 
   function pushTrip(trip) {
     if (!_db || !trip) return;
-    try {
-      const expMap = {};
-      (trip.expenses || []).forEach(e => {
-        if (e && e.id) expMap[e.id] = _clean(e);
-      });
-      const data = _clean({
-        id: trip.id,
-        settings: trip.settings,
-        links: trip.links || [],
-        expenses: expMap,
-        updatedAt: Date.now()
-      });
-      _db.ref(`trips/${trip.id}`).set(data).catch(err => {
-        console.warn('Firebase pushTrip error:', err);
-      });
-    } catch (e) {
-      console.warn('pushTrip error:', e);
-    }
+    _ensureAuth().then(() => {
+      try {
+        const expMap = {};
+        (trip.expenses || []).forEach(e => {
+          if (e && e.id) expMap[e.id] = _clean(e);
+        });
+        const data = _clean({
+          id: trip.id,
+          settings: trip.settings,
+          links: trip.links || [],
+          expenses: expMap,
+          updatedAt: Date.now()
+        });
+        _db.ref(`trips/${trip.id}`).set(data).catch(err => {
+          console.warn('Firebase pushTrip error:', err);
+        });
+      } catch (e) {
+        console.warn('pushTrip error:', e);
+      }
+    });
   }
 
   function pushToTrip(tripId, action, payload) {
@@ -1008,46 +1046,48 @@ const Sync = (() => {
     const tid = tripId || Store.currentTripId;
     if (!tid) return;
 
-    try {
-      if (action === 'add_expense' || action === 'update_expense') {
-        const exp = payload.expense;
-        if (exp && exp.id) {
-          const cleanExp = _clean(exp);
-          _db.ref(`trips/${tid}/expenses/${exp.id}`).set(cleanExp).catch(err => {
-            console.warn('Firebase set expense error:', err);
-          });
+    _ensureAuth().then(() => {
+      try {
+        if (action === 'add_expense' || action === 'update_expense') {
+          const exp = payload.expense;
+          if (exp && exp.id) {
+            const cleanExp = _clean(exp);
+            _db.ref(`trips/${tid}/expenses/${exp.id}`).set(cleanExp).catch(err => {
+              console.warn('Firebase set expense error:', err);
+            });
+            _db.ref(`trips/${tid}/updatedAt`).set(Date.now()).catch(() => {});
+          }
+        } else if (action === 'delete_expense') {
+          if (payload.id) {
+            _db.ref(`trips/${tid}/expenses/${payload.id}`).remove().catch(err => {
+              console.warn('Firebase remove expense error:', err);
+            });
+            _db.ref(`trips/${tid}/updatedAt`).set(Date.now()).catch(() => {});
+          }
+        } else if (action === 'save_settings') {
+          if (payload.settings) {
+            const cleanSettings = _clean(payload.settings);
+            _db.ref(`trips/${tid}/settings`).set(cleanSettings).catch(err => {
+              console.warn('Firebase set settings error:', err);
+            });
+          }
+          if (payload.links) {
+            const cleanLinks = _clean(payload.links);
+            _db.ref(`trips/${tid}/links`).set(cleanLinks).catch(err => {
+              console.warn('Firebase set links error:', err);
+            });
+          }
           _db.ref(`trips/${tid}/updatedAt`).set(Date.now()).catch(() => {});
-        }
-      } else if (action === 'delete_expense') {
-        if (payload.id) {
-          _db.ref(`trips/${tid}/expenses/${payload.id}`).remove().catch(err => {
-            console.warn('Firebase remove expense error:', err);
-          });
-          _db.ref(`trips/${tid}/updatedAt`).set(Date.now()).catch(() => {});
-        }
-      } else if (action === 'save_settings') {
-        if (payload.settings) {
-          const cleanSettings = _clean(payload.settings);
-          _db.ref(`trips/${tid}/settings`).set(cleanSettings).catch(err => {
-            console.warn('Firebase set settings error:', err);
+        } else if (action === 'delete_trip') {
+          const delId = payload.deletedTripId || tid;
+          _db.ref(`trips/${delId}`).remove().catch(err => {
+            console.warn('Firebase delete trip error:', err);
           });
         }
-        if (payload.links) {
-          const cleanLinks = _clean(payload.links);
-          _db.ref(`trips/${tid}/links`).set(cleanLinks).catch(err => {
-            console.warn('Firebase set links error:', err);
-          });
-        }
-        _db.ref(`trips/${tid}/updatedAt`).set(Date.now()).catch(() => {});
-      } else if (action === 'delete_trip') {
-        const delId = payload.deletedTripId || tid;
-        _db.ref(`trips/${delId}`).remove().catch(err => {
-          console.warn('Firebase delete trip error:', err);
-        });
+      } catch (e) {
+        console.warn('pushToTrip error:', e);
       }
-    } catch (e) {
-      console.warn('pushToTrip error:', e);
-    }
+    });
   }
 
   function push(action, payload) {
@@ -1063,6 +1103,7 @@ const Sync = (() => {
       return false;
     }
     setSyncStatus('syncing', '正在將全部行程推送到 Firebase…');
+    await _ensureAuth();
     const trips = Store.allTrips();
     let totalCount = 0;
     try {

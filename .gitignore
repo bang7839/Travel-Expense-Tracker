@@ -1,0 +1,7 @@
+# Private Firebase config (optional local overrides)
+firebase-config.js
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.log
